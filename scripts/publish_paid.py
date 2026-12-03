@@ -33,6 +33,7 @@ key 规范（与 worker.js 的 kvPage 一致）
 """
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -50,8 +51,12 @@ WRANGLER_TOML = ROOT / "tools" / "cf-paywall" / "wrangler.toml"
 
 # KV 单值上限 25 MiB（单文件），付费页最大约 350 KB，留个安全阈值
 MAX_VALUE_BYTES = 20 * 1024 * 1024
-# 并发上传数（KV 免费额度 1000 写/天，这里远低于）
+# 并发上传数（KV 免费额度 1000 写/天；配合增量上传后远低于）
 WORKERS = 8
+
+# 增量上传状态：记录每个 key 上次成功上传时的 sha256。放在 logs/ 而不是 dist_paid/，
+# 因为 build.py 每轮都会 rmtree(dist_paid/) 全量重建。
+STATE_FILE = ROOT / "logs" / "publish_paid_state.json"
 
 # ---- 出口 ---------------------------------------------------------------
 # 不设置显式代理：非 root 进程的流量由 sing-box 透明代理接管。
@@ -107,6 +112,34 @@ def _curl(url: str, method: str, token: str, timeout: int,
                 continue
         return status, payload
     raise RuntimeError(last_err)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_state() -> tuple:
+    """读增量上传状态。返回 (state_dict, existed)；文件不存在或损坏返回 ({}, False)。"""
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        state = data.get("keys") if isinstance(data, dict) else None
+        if isinstance(state, dict):
+            return state, True
+    except Exception:  # noqa: BLE001
+        pass
+    return {}, False
+
+
+def save_state(state: dict):
+    """原子写回状态文件。失败只告警，不影响上传结果。"""
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"version": 1, "keys": state},
+                                  ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️  写增量状态失败（下轮会全量重传）：{e}")
 
 
 def load_dotenv(path=None):
@@ -256,6 +289,8 @@ def main() -> int:
     ap.add_argument("--prune", action="store_true", help="删除 KV 中已不在 dist_paid 的 key")
     ap.add_argument("--verify", action="store_true", help="只读回 KV 校验存在性，不上传")
     ap.add_argument("--date", help="只上传某个归档日（YYYYMMDD），仍会更新 latest/ 与 news/ 索引")
+    ap.add_argument("--force", action="store_true",
+                    help="忽略增量状态，全量重传所有 key（KV 被误删后重建用）")
     args = ap.parse_args()
 
     load_dotenv()
@@ -307,20 +342,67 @@ def main() -> int:
             print(f"❌ {key} 超过 KV 单值上限 20MiB，中止")
             return 1
 
+    # ---- 增量上传：只写内容变了的 key，避免每小时全量重传打爆 CF KV 1000 写/天配额 ----
+    bodies = {key: path.read_bytes() for key, path in files.items()}
+    hashes = {key: _sha256(body) for key, body in bodies.items()}
+    state, state_existed = load_state()
+
+    if not state_existed and not args.force:
+        # 首次运行（没有本地状态）：读回 KV 已有内容算 hash，一致的直接纳入状态，
+        # 避免"第一次全量重传 90 个 key"再次触顶配额。GET 不计写配额。
+        print("🔍 首次运行：读回 KV 校验已有内容，避免消耗写配额 ...")
+        hit = 0
+        for key, body in sorted(bodies.items()):
+            try:
+                remote = kv_get(token, acct, ns, key)
+            except Exception:  # noqa: BLE001
+                remote = None
+            if remote is not None and _sha256(remote) == hashes[key]:
+                state[key] = hashes[key]
+                hit += 1
+        print(f"   已校验 {hit}/{len(files)} 个 key 与本地一致，本次跳过上传")
+
+    if args.force:
+        to_upload = dict(bodies)
+        print(f"🔄 --force：全量重传 {len(to_upload)} 个 key")
+    else:
+        to_upload = {key: body for key, body in bodies.items()
+                     if state.get(key) != hashes[key]}
+        print(f"📤 增量上传：{len(to_upload)} 个 key 待传，"
+              f"{len(files) - len(to_upload)} 个未变化跳过")
+
     ok = fail = 0
     errs = []
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-        futs = {ex.submit(kv_put, token, acct, ns, key, path.read_bytes()): key
-                for key, path in files.items()}
+        futs = {ex.submit(kv_put, token, acct, ns, key, body): key
+                for key, body in to_upload.items()}
         for fut in as_completed(futs):
             key, good, err = fut.result()
             if good:
                 ok += 1
-                print(f"   ✅ {key} ({files[key].stat().st_size / 1024:.0f} KB)")
+                state[key] = hashes[key]
+                print(f"   ✅ {key} ({len(bodies[key]) / 1024:.0f} KB)")
+            else:
+                errs.append((key, err))
+                print(f"   ↪️  {key} 首次失败({err})，稍后串行重试")
+
+    # 并发批次里偶发单个 curl 超时/HTTP2 抖动，串行重试一次避免阻断整条发布链。
+    # 仍然失败才计入 fail，publish_paid 退出非 0，run_daily.sh 不会 push。
+    if errs:
+        time.sleep(3)
+        retry_errs = []
+        print(f"🔁 串行重试 {len(errs)} 个失败 key（--http1.1 由 _curl 自动启用）")
+        for key, err in errs:
+            k2, good, err2 = kv_put(token, acct, ns, key, bodies[key])
+            if good:
+                ok += 1
+                state[key] = hashes[key]
+                print(f"   ✅ {key} 重试成功 ({len(bodies[key]) / 1024:.0f} KB)")
             else:
                 fail += 1
-                errs.append((key, err))
-                print(f"   ❌ {key}: {err}")
+                retry_errs.append((key, err2))
+                print(f"   ❌ {key}: 重试仍失败 {err2}")
+        errs = retry_errs
 
     if args.prune:
         try:
@@ -333,10 +415,15 @@ def main() -> int:
             print(f"🧹 清理 {len(stale)} 个陈旧 key：")
             for k in stale:
                 print(f"   {'🗑️ ' if kv_delete(token, acct, ns, k) else '⚠️ '} {k}")
+                state.pop(k, None)   # 同步移除本地状态，避免 --force 时才重建
         else:
             print("🧹 无陈旧 key")
 
-    print(f"完成：成功 {ok}，失败 {fail}")
+    # 只保留本地仍存在的 key，防止状态文件无限膨胀
+    state = {k: v for k, v in state.items() if k in files}
+    save_state(state)
+    skipped = len(files) - ok - fail
+    print(f"完成：成功 {ok}，失败 {fail}（跳过未变化 {skipped}）")
     return 1 if fail else 0
 
 
